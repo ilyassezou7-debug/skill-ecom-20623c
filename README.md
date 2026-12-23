@@ -9,6 +9,14 @@
 
 ما تصيفطش لـ Claude غير اللينك، يقدر ما يقراهش.
 
+## كيت ديال تيست المونتاج
+**[تيليشارجي الكيت (ZIP)](../../releases/latest/download/MONTAGE_TEST_KIT.zip)**
+
+فيه كلشي واجد: الصوت، 15 لقطة، السكريبت، الموسيقى، البرومبتات ومثال ديال النتيجة.
+
+1. فك الـ ZIP وحل Claude Code فالدوسي ديالو.
+2. كتب: **Read PROMPT.txt and do it.**
+
 ## السكيل الكامل (مع السكريبتات)
 **[ورك هنا وتيليشارجي السكيل (ZIP)](../../releases/latest/download/ecom-maroc-formation.zip)**
 

@@ -1,10 +1,12 @@
 """Vertical ad editor: voice + clips -> synced 720x1280 MP4 with captions, hook title and quiet music.
-python montage.py project.json     (needs ffmpeg/ffprobe in PATH and: pip install faster-whisper)
+python montage.py project.json [project2.json ...]     (needs ffmpeg/ffprobe in PATH and: pip install faster-whisper)
 project.json: voice, lines[{text, clip, from?, start?}], hook[2]?, music?, output?, font?, language?
 """
 import difflib, json, os, re, subprocess, sys, tempfile
+from concurrent.futures import ThreadPoolExecutor
 
 W, H, FPS = 720, 1280, 30
+MODEL = None
 
 def run(*c, cwd=None):
     r = subprocess.run([str(x) for x in c], capture_output=True, text=True, encoding='utf-8', errors='replace', cwd=cwd)
@@ -20,14 +22,22 @@ def norm(s):
 
 def word_times(voice, lang, script):
     """Start time of every script word: whisper timings mapped to our own text by character alignment."""
-    from faster_whisper import WhisperModel
-    segs, _ = WhisperModel('small', device='cpu', compute_type='int8').transcribe(voice, language=lang, word_timestamps=True)
+    cache, key = voice + '.words.json', [os.path.getsize(voice), int(os.path.getmtime(voice)), lang]
+    try: d = json.load(open(cache, encoding='utf-8')); ws = d['words'] if d['key'] == key else None
+    except Exception: ws = None
+    if ws is None:
+        global MODEL
+        if MODEL is None:
+            from faster_whisper import WhisperModel
+            MODEL = WhisperModel('small', device='cpu', compute_type='int8', cpu_threads=min(8, os.cpu_count() or 4))
+        segs, _ = MODEL.transcribe(voice, language=lang, word_timestamps=True, beam_size=1)
+        ws = [[w.word, w.start, w.end] for s in segs for w in s.words or []]
+        json.dump({'key': key, 'words': ws}, open(cache, 'w', encoding='utf-8'), ensure_ascii=False)
     heard, times = '', []
-    for s in segs:
-        for w in s.words or []:
-            n = norm(w.word)
-            times += [w.start + (w.end - w.start) * i / max(1, len(n)) for i in range(len(n))]
-            heard += n
+    for w, a, b in ws:
+        n = norm(w)
+        times += [a + (b - a) * i / max(1, len(n)) for i in range(len(n))]
+        heard += n
     if not heard: sys.exit('No speech found in the voice file.')
     text = ''.join(norm(w) for w in script)
     m = {}
@@ -52,8 +62,8 @@ def ts(t):
 
 def clean(s): return s.replace('\\', '').replace('{', '(').replace('}', ')').replace('\n', ' ')
 
-def main():
-    pj = os.path.abspath(sys.argv[1]); base = os.path.dirname(pj)
+def build(pj):
+    pj = os.path.abspath(pj); base = os.path.dirname(pj)
     P = json.load(open(pj, encoding='utf-8-sig')); f = lambda x: os.path.join(base, x)
     L, voice = P['lines'], f(P['voice'])
     for x in [voice] + [f(l['clip']) for l in L] + ([f(P['music'])] if P.get('music') else []):
@@ -92,17 +102,18 @@ def main():
     out = f(P.get('output', 'final.mp4'))
     with tempfile.TemporaryDirectory() as tmp:
         open(os.path.join(tmp, 'a.ass'), 'w', encoding='utf-8').write('\n'.join(ass))
-        names = []
-        for n, l in enumerate(L):
+        def shot(n):
+            l = L[n]
             fr = round(cuts[n + 1] * FPS) - round(cuts[n] * FPS); need = fr / FPS
             src, a = f(l['clip']), float(l.get('from', 0)); have = dur(src) - a
             if have <= .1: sys.exit(f'Line {n + 1}: "from" is past the end of {l["clip"]}')
             slow = min(2, max(1, need / have))   # short clip: slow down to half speed at most, then hold the last frame
             vf = (f'setpts={slow:.4f}*(PTS-STARTPTS),scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1,fps={FPS},'
                   f'tpad=stop_mode=clone:stop_duration={need:.2f},format=yuv420p')
-            run('ffmpeg', '-y', '-v', 'error', '-ss', a, '-i', src, '-an', '-vf', vf, '-frames:v', fr, '-c:v', 'libx264', '-crf', 16, '-preset', 'veryfast', os.path.join(tmp, f'{n}.mp4'))
+            run('ffmpeg', '-y', '-v', 'error', '-ss', a, '-i', src, '-an', '-vf', vf, '-frames:v', fr, '-c:v', 'libx264', '-crf', 16, '-preset', 'ultrafast', os.path.join(tmp, f'{n}.mp4'))
             if need / have > 2: print(f'NOTE line {n + 1}: clip too short, last frame is held')
-            names.append(f"file '{n}.mp4'")
+        with ThreadPoolExecutor(max(2, min(4, (os.cpu_count() or 4) // 2))) as ex: list(ex.map(shot, range(len(L))))
+        names = [f"file '{n}.mp4'" for n in range(len(L))]
         open(os.path.join(tmp, 'l.txt'), 'w').write('\n'.join(names))
         cmd = ['ffmpeg', '-y', '-v', 'error', '-f', 'concat', '-i', 'l.txt', '-i', voice]
         v = '[1:a]aresample=48000,loudnorm=I=-16:TP=-1.5,aresample=48000,apad'
@@ -112,8 +123,10 @@ def main():
                   '[v][d]amix=inputs=2:duration=first:normalize=0')
         else: au = v
         au += f',alimiter=limit=0.9,afade=t=out:st={max(0, total - .5):.2f}:d=0.5[a]'
-        run(*cmd, '-filter_complex', '[0:v]ass=a.ass[o];' + au, '-map', '[o]', '-map', '[a]', '-t', f'{total:.3f}', '-c:v', 'libx264', '-crf', 19, '-preset', 'medium',
+        run(*cmd, '-filter_complex', '[0:v]ass=a.ass[o];' + au, '-map', '[o]', '-map', '[a]', '-t', f'{total:.3f}', '-c:v', 'libx264', '-crf', 19, '-preset', 'veryfast',
             '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart', out, cwd=tmp)
     print(f'DONE {out}  {dur(out):.1f} s')
 
-if __name__ == '__main__': main()
+if __name__ == '__main__':
+    if len(sys.argv) < 2: sys.exit(__doc__)
+    for x in sys.argv[1:]: build(x)
